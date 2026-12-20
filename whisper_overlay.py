@@ -7,7 +7,7 @@ Use `setup_overlay_env.ps1` to build the local GPU-ready environment.
 import tkinter as tk
 from tkinter import simpledialog
 import threading
-import json, os, tempfile, time, importlib
+import json, os, tempfile, time, importlib, glob, queue, re
 import sys
 import ctypes
 import logging
@@ -21,16 +21,19 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 LOG_DIR = os.path.join(APP_DIR, "logs")
 LOG_PATH = os.path.join(LOG_DIR, f"whisper_overlay-{os.getpid()}.log")
 CRASH_LOG_PATH = os.path.join(LOG_DIR, f"whisper_overlay-crash-{os.getpid()}.log")
+LOG_RETENTION_DAYS = 7
 
 KNOWN_MODELS = [
     "tiny", "tiny.en", "base", "base.en",
     "small", "small.en", "medium", "medium.en",
-    "large-v1", "large-v2", "large-v3", "whisper-1",
+    "large-v1", "large-v2", "large-v3", "large-v3-turbo",
+    "distil-large-v3", "whisper-1",
 ]
 
 DEFAULT_CFG = {
     "backend":    "auto",
     "endpoint":   "http://localhost:8000/v1/audio/transcriptions",
+    "endpoint_timeout_sec": 120,
     "language":   "ru",
     "model":      "whisper-1",
     "device":     "auto",
@@ -62,11 +65,30 @@ _FAULT_LOG_FILE = None
 _DLL_DIR_HANDLES = []
 
 
+def _cleanup_old_logs(max_age_days=LOG_RETENTION_DAYS):
+    cutoff = time.time() - max_age_days * 86400
+    pid_marker = f"-{os.getpid()}."
+    try:
+        entries = list(os.scandir(LOG_DIR))
+    except OSError:
+        return
+    for entry in entries:
+        name = entry.name
+        if not name.startswith("whisper_overlay-") or pid_marker in name:
+            continue
+        try:
+            if entry.is_file() and entry.stat().st_mtime < cutoff:
+                os.unlink(entry.path)
+        except OSError:
+            continue
+
+
 def _setup_logging():
     if LOGGER.handlers:
         return LOGGER
 
     os.makedirs(LOG_DIR, exist_ok=True)
+    _cleanup_old_logs()
     LOGGER.setLevel(logging.INFO)
     LOGGER.propagate = False
 
@@ -118,6 +140,148 @@ _enable_fault_logging()
 _install_exception_hooks()
 
 
+def clamp_opacity(value, default=0.93):
+    try:
+        opacity = float(value)
+    except (TypeError, ValueError):
+        return default
+    return max(0.3, min(1.0, opacity))
+
+
+def clean_transcript(text):
+    text = re.sub(r"\s+", " ", text)
+    text = re.sub(r"\s([.,!?:;])", r"\1", text)
+    return text.strip()
+
+
+def capitalize_first(text):
+    text = text.strip()
+    if not text:
+        return text
+    return text[0].upper() + text[1:]
+
+
+def ensure_period(text):
+    text = text.rstrip("\n").rstrip()
+    if text and text[-1] not in ".!?":
+        return text + "."
+    return text
+
+
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE = 0x0002
+
+
+def _set_windows_clipboard(text):
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.OpenClipboard.restype = wintypes.BOOL
+    user32.EmptyClipboard.argtypes = []
+    user32.EmptyClipboard.restype = wintypes.BOOL
+    user32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
+    user32.SetClipboardData.restype = ctypes.c_void_p
+    user32.CloseClipboard.argtypes = []
+    user32.CloseClipboard.restype = wintypes.BOOL
+
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.restype = wintypes.BOOL
+    kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalFree.restype = ctypes.c_void_p
+
+    data = (text + "\0").encode("utf-16-le")
+    opened = False
+    for _ in range(10):
+        if user32.OpenClipboard(None):
+            opened = True
+            break
+        time.sleep(0.02)
+    if not opened:
+        raise OSError("OpenClipboard failed")
+
+    hglobal = None
+    try:
+        if not user32.EmptyClipboard():
+            raise OSError("EmptyClipboard failed")
+        hglobal = kernel32.GlobalAlloc(GMEM_MOVEABLE, len(data))
+        if not hglobal:
+            raise OSError("GlobalAlloc failed")
+        ptr = kernel32.GlobalLock(hglobal)
+        if not ptr:
+            raise OSError("GlobalLock failed")
+        try:
+            ctypes.memmove(ptr, data, len(data))
+        finally:
+            kernel32.GlobalUnlock(hglobal)
+        if not user32.SetClipboardData(CF_UNICODETEXT, hglobal):
+            raise OSError("SetClipboardData failed")
+        hglobal = None  # memory is owned by the clipboard now
+    finally:
+        if hglobal:
+            kernel32.GlobalFree(hglobal)
+        user32.CloseClipboard()
+
+
+def set_clipboard_text(text, root=None):
+    """Put text to the system clipboard so it survives app exit."""
+    if os.name == "nt":
+        try:
+            _set_windows_clipboard(text)
+            return
+        except Exception:
+            LOGGER.exception("win32 clipboard write failed, falling back to tk")
+    if root is not None:
+        root.clipboard_clear()
+        root.clipboard_append(text)
+        try:
+            root.update()
+        except Exception:
+            pass
+
+
+SINGLE_INSTANCE_MUTEX = "Local\\WhisperOverlaySingleInstance"
+_SINGLE_INSTANCE_HANDLE = None
+
+
+def acquire_single_instance():
+    """Returns (acquired, handle). Always succeeds on non-Windows."""
+    global _SINGLE_INSTANCE_HANDLE
+    if os.name != "nt":
+        return True, None
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_bool
+
+    handle = kernel32.CreateMutexW(None, False, SINGLE_INSTANCE_MUTEX)
+    if not handle:
+        return True, None
+    error_already_exists = 183
+    if ctypes.get_last_error() == error_already_exists:
+        kernel32.CloseHandle(handle)
+        return False, None
+    _SINGLE_INSTANCE_HANDLE = handle
+    return True, handle
+
+
+def show_message_box(text, title="Whisper Overlay"):
+    if os.name == "nt":
+        try:
+            ctypes.windll.user32.MessageBoxW(None, text, title, 0x40)
+            return
+        except Exception:
+            pass
+    print(text)
+
+
 def _infer_model_name_from_path(path):
     normalized = path.lower().replace("\\", "/").replace("_", "-")
     for name in sorted(KNOWN_MODELS, key=len, reverse=True):
@@ -152,6 +316,7 @@ def _register_windows_gpu_dll_dirs():
         os.path.join(site_packages, "torch", "lib"),
         os.path.join(site_packages, "ctranslate2"),
     ])
+    candidates.extend(sorted(glob.glob(os.path.join(site_packages, "nvidia", "*", "bin"))))
 
     for module_name in ("torch", "ctranslate2"):
         try:
@@ -289,6 +454,10 @@ def resolve_whisper_runtime(preferred_device="auto", preferred_compute_type="aut
 
     if compute_type == "auto":
         resolved_compute_type = "float16" if resolved_device == "cuda" else "int8"
+    elif resolved_device != "cuda" and compute_type == "float16":
+        resolved_compute_type = "float32"
+    elif resolved_device != "cuda" and compute_type in {"int8_float16", "int8_bfloat16"}:
+        resolved_compute_type = "int8"
     else:
         resolved_compute_type = compute_type
 
@@ -347,8 +516,9 @@ class WhisperOverlay:
     def __init__(self):
         self.cfg = load_cfg()
         self.recording      = False
-        self.audio_data     = []           # all chunks accumulated
+        self.audio_data     = []           # chunks of the current recording session
         self._audio_lock    = threading.Lock()
+        self._session_id    = 0            # increments on every start of recording
         self.stream         = None
         self._hotkey_ok     = False
         self._stats_after   = None
@@ -356,9 +526,12 @@ class WhisperOverlay:
         self._rt_thread     = None         # realtime transcription thread
         self._last_partial  = ""           # last partial text shown
         self._hotkey_ref    = None
+        self._mouse_listener = None
         self._local_model   = None
         self._local_model_source = None
         self._local_model_lock = threading.Lock()
+        self._model_load_lock = threading.Lock()
+        self._model_generation = 0
         self._preload_thread = None
         self._preload_started = False
         self._preload_failed = False
@@ -368,6 +541,8 @@ class WhisperOverlay:
         self._runtime_notice = None
         self._last_backend  = None
         self._endpoint_down = False
+        self._closing       = False
+        self._ui_queue      = queue.Queue()
         self.collapsed      = False
         self._drag_x = self._drag_y = 0
 
@@ -376,10 +551,11 @@ class WhisperOverlay:
         self.root.title("Whisper")
         self.root.configure(bg=C["bg"])
         self.root.attributes("-topmost", True)
-        self.root.attributes("-alpha", self.cfg["opacity"])
+        self.root.attributes("-alpha", clamp_opacity(self.cfg.get("opacity")))
         self.root.resizable(True, False)
 
         self._build_ui()
+        self.root.after(40, self._poll_ui_queue)
         self._try_register_hotkey()
         self._init_mouse()
         self._check_deps()
@@ -434,15 +610,25 @@ class WhisperOverlay:
         except Exception:
             return "ram=? cpu=?"
 
-    def _get_audio_summary(self):
-        try:
-            with self._audio_lock:
-                count = len(self.audio_data)
-                frames = sum(len(chunk) for chunk in self.audio_data)
-            sec = frames / float(self.cfg["samplerate"]) if frames else 0.0
-            return count, frames, sec
-        except Exception:
-            return 0, 0, 0.0
+    def _ui_call(self, fn):
+        """Schedule a callable on the Tk main thread (safe from worker threads)."""
+        if self._closing:
+            return
+        self._ui_queue.put(fn)
+
+    def _poll_ui_queue(self):
+        if self._closing:
+            return
+        while True:
+            try:
+                fn = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn()
+            except Exception as err:
+                self._log_exception("ui queue callback", err)
+        self.root.after(40, self._poll_ui_queue)
 
     # ── UI ────────────────────────────────────────────────────────────────────
 
@@ -731,6 +917,8 @@ class WhisperOverlay:
             self.stats_lbl.configure(text="[pip install psutil]")
 
     def _update_stats(self):
+        if self._closing:
+            return
         try:
             import psutil
             mem = self._proc.memory_info().rss / 1024 / 1024
@@ -751,11 +939,12 @@ class WhisperOverlay:
             def on_click(x, y, button, pressed):
                 # Button.x1 = M4 (back), Button.x2 = M5 (forward)
                 if button == mouse.Button.x1 and pressed:
-                    self.root.after(0, self.toggle_record)
+                    self._ui_call(self.toggle_record)
 
             listener = mouse.Listener(on_click=on_click)
             listener.daemon = True
             listener.start()
+            self._mouse_listener = listener
             self._set_status("M4 готов")
         except ImportError:
             self._set_status("нет pynput (pip install pynput)")
@@ -777,12 +966,16 @@ class WhisperOverlay:
             self._set_status("нет sounddevice!", True)
             return
 
+        self._session_id += 1
+        session_id = self._session_id
         self.recording = True
-        self.audio_data = []
+        with self._audio_lock:
+            self.audio_data = []
         self._last_partial = ""
         self._partial_busy = False
         self._log(
             "recording started",
+            session=session_id,
             samplerate=self.cfg.get("samplerate"),
             chunk_sec=self.cfg.get("chunk_sec"),
             partial_context_sec=self.cfg.get("partial_context_sec"),
@@ -790,38 +983,72 @@ class WhisperOverlay:
             backend=self._choose_backend(),
             perf=self._get_perf_snapshot(),
         )
-        self.rec_btn.configure(bg=C["rec"], fg="white", text="  STOP")
-        self._set_status("запись…")
-        self._animate_wave()
 
         sr = self.cfg["samplerate"]
 
         def cb(indata, frames, t, status):
             if status:
                 self._log("audio callback status", status=status)
-            if self.recording:
+            if self.recording and self._session_id == session_id:
                 with self._audio_lock:
                     self.audio_data.append(indata.copy())
 
-        self.stream = sd.InputStream(samplerate=sr, channels=1,
-                                     dtype="float32", callback=cb)
-        self.stream.start()
+        stream = None
+        try:
+            stream = sd.InputStream(samplerate=sr, channels=1,
+                                    dtype="float32", callback=cb)
+            stream.start()
+        except Exception as err:
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            self.recording = False
+            self._log_exception("start recording", err)
+            self._set_status(f"микрофон: {err}", True)
+            return
+
+        self.stream = stream
+        self.rec_btn.configure(bg=C["rec"], fg="white", text="  STOP")
+        self._set_status("запись…")
+        self._animate_wave()
 
         # Поток реалтайм-расшифровки
-        self._rt_thread = threading.Thread(target=self._realtime_loop, daemon=True)
+        self._rt_thread = threading.Thread(
+            target=self._realtime_loop,
+            args=(session_id,),
+            name=f"realtime-{session_id}",
+            daemon=True,
+        )
         self._rt_thread.start()
 
     def _stop_record(self):
         self.recording = False
+        session_id = self._session_id
         if self.stream:
-            self.stream.stop()
-            self.stream.close()
+            try:
+                self.stream.stop()
+            except Exception:
+                self._log_exception("stop audio stream")
+            try:
+                self.stream.close()
+            except Exception:
+                self._log_exception("close audio stream")
             self.stream = None
 
-        count, frames, sec = self._get_audio_summary()
+        # Take an immutable snapshot of this session right away so a quick
+        # restart of recording cannot mix audio between sessions.
+        with self._audio_lock:
+            snapshot = self.audio_data
+            self.audio_data = []
+
+        frames = sum(len(chunk) for chunk in snapshot)
+        sec = frames / float(self.cfg["samplerate"]) if frames else 0.0
         self._log(
             "recording stopped",
-            chunks=count,
+            session=session_id,
+            chunks=len(snapshot),
             frames=frames,
             seconds=f"{sec:.2f}",
             perf=self._get_perf_snapshot(),
@@ -830,22 +1057,27 @@ class WhisperOverlay:
         self.wave_lbl.configure(text="")
         self.live_lbl.configure(text="")
         self._set_status("финальная расшифровка…")
-        threading.Thread(target=self._transcribe_full_after_stop, daemon=True).start()
+        threading.Thread(
+            target=self._finalize_session,
+            args=(session_id, snapshot),
+            name=f"final-{session_id}",
+            daemon=True,
+        ).start()
 
     # ── Реалтайм ─────────────────────────────────────────────────────────────
 
-    def _realtime_loop(self):
+    def _realtime_loop(self, session_id):
         """Каждые chunk_sec секунд расшифровывает только свежий хвост аудио."""
         chunk_sec = int(self.cfg.get("chunk_sec", 3))
         context_sec = max(chunk_sec, int(self.cfg.get("partial_context_sec", 8)))
-        self._log("realtime loop started", chunk_sec=chunk_sec, context_sec=context_sec)
-        while self.recording:
+        self._log("realtime loop started", session=session_id, chunk_sec=chunk_sec, context_sec=context_sec)
+        while self.recording and self._session_id == session_id:
             time.sleep(chunk_sec)
-            if not self.recording:
+            if not self.recording or self._session_id != session_id:
                 break
             if self._choose_backend() == "local" and not self._is_local_model_ready():
                 self._start_model_preload()
-                self._log("partial skipped, model not ready yet", perf=self._get_perf_snapshot())
+                self._log("partial skipped, model not ready yet", session=session_id, perf=self._get_perf_snapshot())
                 continue
             if self._partial_busy:
                 continue
@@ -858,20 +1090,21 @@ class WhisperOverlay:
                 frames = sum(len(chunk) for chunk in snapshot)
                 self._log(
                     "partial transcription start",
+                    session=session_id,
                     seconds=f"{frames / float(self.cfg['samplerate']):.2f}",
                     perf=self._get_perf_snapshot(),
                 )
-                self._transcribe_snapshot(snapshot, partial=True)
+                self._transcribe_snapshot(snapshot, partial=True, session_id=session_id)
                 self._partial_error = False
-            except Exception:
-                self._partial_error = True
             finally:
                 self._partial_busy = False
-        self._log("realtime loop stopped")
+        self._log("realtime loop stopped", session=session_id)
 
-    def _transcribe_snapshot(self, snapshot, partial=False):
+    def _transcribe_snapshot(self, snapshot, partial=False, session_id=None):
         try:
             if not snapshot:
+                if not partial and session_id is not None:
+                    self._ui_call(lambda s=session_id: self._handle_empty_final(s))
                 return
             frames = sum(len(chunk) for chunk in snapshot)
             start = time.perf_counter()
@@ -881,6 +1114,7 @@ class WhisperOverlay:
                     self._log(
                         "transcription request",
                         mode="partial" if partial else "final",
+                        session=session_id,
                         seconds=f"{frames / float(self.cfg['samplerate']):.2f}",
                         tmp=tmp,
                         perf=self._get_perf_snapshot(),
@@ -892,6 +1126,7 @@ class WhisperOverlay:
             self._log(
                 "transcription done",
                 mode="partial" if partial else "final",
+                session=session_id,
                 backend=backend,
                 seconds=f"{frames / float(self.cfg['samplerate']):.2f}",
                 elapsed=f"{time.perf_counter() - start:.2f}s",
@@ -900,45 +1135,41 @@ class WhisperOverlay:
             )
 
             if partial:
-                self.root.after(0, lambda t=text, b=backend: self._show_partial(t, b))
+                self._ui_call(lambda t=text, b=backend: self._show_partial(t, b, session_id))
             else:
-                self.root.after(0, lambda t=text, b=backend: self._show_result(t, b))
+                self._ui_call(lambda t=text, b=backend: self._show_result(t, b, session_id))
 
         except Exception as err:
             self._log_exception("transcribe snapshot", err)
             if partial:
-                self.root.after(0, lambda e=err: self._set_status(f"live: {e}", True))
-            if not partial:
-                self.root.after(0, lambda e=err: self._set_status(f"ошибка: {e}", True))
+                self._ui_call(lambda e=err: self._handle_partial_error(e, session_id))
+            else:
+                self._ui_call(lambda e=err: self._handle_final_error(e, session_id))
 
-    def _transcribe_full(self):
-        with self._audio_lock:
-            snapshot = self.audio_data
-            self.audio_data = []
-        frames = sum(len(chunk) for chunk in snapshot)
-        self._log(
-            "final transcription start",
-            seconds=f"{frames / float(self.cfg['samplerate']):.2f}",
-            perf=self._get_perf_snapshot(),
-        )
-        self._transcribe_snapshot(snapshot, partial=False)
+    def _handle_partial_error(self, err, session_id=None):
+        if not self.recording or (session_id is not None and session_id != self._session_id):
+            return
+        self._set_status(f"live: {err}", True)
 
-    def _transcribe_full_after_stop(self):
-        # Let the realtime loop exit and finish any in-flight partial pass first.
-        rt = self._rt_thread
-        if rt and rt.is_alive():
-            self._log("waiting realtime thread", timeout=max(1, int(self.cfg.get("chunk_sec", 3)) + 1))
-            rt.join(timeout=max(1, int(self.cfg.get("chunk_sec", 3)) + 1))
-        while self._partial_busy:
-            self._log("waiting partial pass", perf=self._get_perf_snapshot())
-            time.sleep(0.05)
+    def _handle_final_error(self, err, session_id=None):
+        if session_id is not None and session_id != self._session_id:
+            return
+        self._set_status(f"ошибка: {err}", True)
+
+    def _handle_empty_final(self, session_id=None):
+        if session_id is not None and session_id != self._session_id:
+            return
+        self.live_lbl.configure(text="")
+        self._set_status("готов")
+
+    def _finalize_session(self, session_id, snapshot):
         if self._choose_backend() == "local" and not self._is_local_model_ready():
             self._start_model_preload()
             pt = self._preload_thread
             if pt and pt.is_alive():
-                self._log("waiting model preload before final", perf=self._get_perf_snapshot())
+                self._log("waiting model preload before final", session=session_id, perf=self._get_perf_snapshot())
                 pt.join()
-        self._transcribe_full()
+        self._transcribe_snapshot(snapshot, partial=False, session_id=session_id)
 
     def _build_recent_snapshot(self, context_sec):
         sr = int(self.cfg["samplerate"])
@@ -974,9 +1205,11 @@ class WhisperOverlay:
 
     # ── Отображение ───────────────────────────────────────────────────────────
 
-    def _show_partial(self, text, backend=None):
+    def _show_partial(self, text, backend=None, session_id=None):
         """Обновляет текст во время записи (серым, с индикатором)."""
         if not self.recording:
+            return
+        if session_id is not None and session_id != self._session_id:
             return
         self._last_partial = text
         self._update_backend_label(backend)
@@ -986,8 +1219,11 @@ class WhisperOverlay:
         label = f"● live {backend}" if backend else "● live"
         self.live_lbl.configure(text=label)
 
-    def _show_result(self, text, backend=None):
+    def _show_result(self, text, backend=None, session_id=None):
         """Финальный результат — белый текст."""
+        if session_id is not None and session_id != self._session_id:
+            self._log("stale final result ignored", session=session_id, current=self._session_id)
+            return
         self._update_backend_label(backend)
         self.result_txt.configure(state="normal")
         self.result_txt.delete("1.0", "end")
@@ -1013,30 +1249,26 @@ class WhisperOverlay:
         t = self.result_txt.get("1.0", "end").strip()
         if not t:
             return
-        self.root.clipboard_clear()
-        self.root.clipboard_append(t)
+        set_clipboard_text(t, self.root)
         if not silent:
             self._set_status("скопировано!")
 
     def _clean(self):
-        import re
-        t = self.result_txt.get("1.0", "end")
-        t = re.sub(r"\s+", " ", t)
-        t = re.sub(r"\s([.,!?:;])", r"\1", t).strip()
+        t = clean_transcript(self.result_txt.get("1.0", "end"))
         self.result_txt.delete("1.0", "end")
         self.result_txt.insert("1.0", t)
 
     def _capitalize(self):
-        t = self.result_txt.get("1.0", "end").strip()
-        if t:
-            self.result_txt.delete("1.0", "end")
-            self.result_txt.insert("1.0", t[0].upper() + t[1:])
+        t = capitalize_first(self.result_txt.get("1.0", "end"))
+        self.result_txt.delete("1.0", "end")
+        self.result_txt.insert("1.0", t)
 
     def _add_period(self):
         t = self.result_txt.get("1.0", "end").rstrip("\n").rstrip()
-        if t and t[-1] not in ".!?":
+        updated = ensure_period(t)
+        if updated != t:
             self.result_txt.delete("1.0", "end")
-            self.result_txt.insert("1.0", t + ".")
+            self.result_txt.insert("1.0", updated)
 
     def _clear(self):
         self.result_txt.delete("1.0", "end")
@@ -1048,8 +1280,7 @@ class WhisperOverlay:
         full = (cur + " " + text).strip() if cur else text
         self.result_txt.delete("1.0", "end")
         self.result_txt.insert("1.0", full)
-        self.root.clipboard_clear()
-        self.root.clipboard_append(full)
+        set_clipboard_text(full, self.root)
         self._set_status("вставлено + скопировано!")
 
     def _add_snippet(self):
@@ -1067,13 +1298,14 @@ class WhisperOverlay:
         win.configure(bg=C["bg"])
         win.attributes("-topmost", True)
         win.resizable(False, False)
-        win.geometry("400x310")
+        win.geometry("400x360")
 
         tk.Label(win, text="Настройки", bg=C["bg"], fg=C["text"],
                  font=("Consolas", 12, "bold")).pack(pady=10)
 
         fields = []
         for label, key in [("Endpoint",     "endpoint"),
+                           ("Таймаут API", "endpoint_timeout_sec"),
                            ("Горячая кл",  "hotkey"),
                            ("Прозрачность","opacity"),
                            ("Чанк (сек)",  "chunk_sec"),
@@ -1095,11 +1327,16 @@ class WhisperOverlay:
             for var, key in fields:
                 v = var.get().strip()
                 if key == "opacity":
+                    v = clamp_opacity(v, 0.93)
                     try:
-                        v = float(v)
                         self.root.attributes("-alpha", v)
+                    except Exception:
+                        pass
+                elif key == "endpoint_timeout_sec":
+                    try:
+                        v = max(5, int(v))
                     except ValueError:
-                        v = 0.93
+                        v = 120
                 elif key == "chunk_sec":
                     try:
                         v = max(1, int(v))
@@ -1113,6 +1350,7 @@ class WhisperOverlay:
                 elif key in {"device", "compute_type"}:
                     v = v.lower() or "auto"
                 self.cfg[key] = v
+            self._endpoint_down = False
             self._release_local_model()
             save_cfg(self.cfg)
             self._try_register_hotkey()
@@ -1179,7 +1417,7 @@ class WhisperOverlay:
                     pass
             self._hotkey_ref = keyboard.add_hotkey(
                 self.cfg["hotkey"],
-                lambda: self.root.after(0, self.toggle_record),
+                lambda: self._ui_call(self.toggle_record),
             )
             self._hotkey_ok = True
         except ImportError:
@@ -1188,7 +1426,7 @@ class WhisperOverlay:
             self._set_status(f"хоткей: {err}", True)
 
     def _check_deps(self):
-        missing = [lib for lib in ["sounddevice", "numpy", "scipy", "requests", "pynput"]
+        missing = [lib for lib in ["sounddevice", "numpy", "requests", "pynput"]
                    if not importlib.util.find_spec(lib)]
         if missing:
             self._set_status(f"pip install {' '.join(missing)}", True)
@@ -1234,7 +1472,16 @@ class WhisperOverlay:
         import requests
 
         lang = self.cfg["language"]
-        self._log("endpoint request", endpoint=self.cfg.get("endpoint"), model=self.cfg.get("model"))
+        try:
+            read_timeout = max(5, int(self.cfg.get("endpoint_timeout_sec", 120)))
+        except (TypeError, ValueError):
+            read_timeout = 120
+        self._log(
+            "endpoint request",
+            endpoint=self.cfg.get("endpoint"),
+            model=self.cfg.get("model"),
+            timeout=f"5/{read_timeout}",
+        )
         with open(wav_path, "rb") as f:
             data = {"model": self.cfg["model"]}
             if lang and lang != "авто":
@@ -1243,7 +1490,7 @@ class WhisperOverlay:
                 self.cfg["endpoint"],
                 files={"file": ("audio.wav", f, "audio/wav")},
                 data=data,
-                timeout=15,
+                timeout=(5, read_timeout),
             )
             r.raise_for_status()
             return r.json().get("text", "").strip()
@@ -1265,7 +1512,6 @@ class WhisperOverlay:
         segments, _info = model.transcribe(
             wav_path,
             language=language,
-            word_timestamps=True,
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 250},
             beam_size=1,
@@ -1329,9 +1575,7 @@ class WhisperOverlay:
                 return root
         return None
 
-    def _get_local_model(self):
-        source = self._resolve_local_model_source()
-        device, compute_type = self._resolve_runtime_device()
+    def _cached_local_model(self, source, device, compute_type):
         with self._local_model_lock:
             if (
                 self._local_model is not None
@@ -1340,7 +1584,42 @@ class WhisperOverlay:
                 and self.cfg.get("_runtime_compute_type") == compute_type
             ):
                 return self._local_model
+        return None
 
+    def _load_whisper_model(self, model_cls, source, device, compute_type):
+        try:
+            model = model_cls(source, device=device, compute_type=compute_type)
+            return model, device, compute_type
+        except RuntimeError as err:
+            fallback = self._get_runtime_fallback(err, device, compute_type)
+            if not fallback:
+                raise
+            device, compute_type = fallback
+            self._log(
+                "retry loading local model on fallback runtime",
+                source=source,
+                device=device,
+                compute_type=compute_type,
+            )
+            model = model_cls(source, device=device, compute_type=compute_type)
+            return model, device, compute_type
+
+    def _get_local_model(self):
+        source = self._resolve_local_model_source()
+        device, compute_type = self._resolve_runtime_device()
+        cached = self._cached_local_model(source, device, compute_type)
+        if cached is not None:
+            return cached
+
+        # The heavy load happens outside _local_model_lock so the UI thread
+        # never blocks on _release_local_model / _is_local_model_ready.
+        with self._model_load_lock:
+            cached = self._cached_local_model(source, device, compute_type)
+            if cached is not None:
+                return cached
+
+            with self._local_model_lock:
+                generation = self._model_generation
             _register_windows_gpu_dll_dirs()
             from faster_whisper import WhisperModel
 
@@ -1351,33 +1630,25 @@ class WhisperOverlay:
                 compute_type=compute_type,
                 perf=self._get_perf_snapshot(),
             )
-            try:
-                self._local_model = WhisperModel(
-                    source,
-                    device=device,
-                    compute_type=compute_type,
-                )
-            except RuntimeError as err:
-                fallback = self._get_runtime_fallback(err, device, compute_type)
-                if not fallback:
-                    raise
-                device, compute_type = fallback
-                self._log(
-                    "retry loading local model on fallback runtime",
-                    source=source,
-                    device=device,
-                    compute_type=compute_type,
-                )
-                self._local_model = WhisperModel(
-                    source,
-                    device=device,
-                    compute_type=compute_type,
-                )
-            self._local_model_source = source
-            self.cfg["_runtime_device"] = device
-            self.cfg["_runtime_compute_type"] = compute_type
-            self._log("local model loaded", source=source, device=device, compute_type=compute_type)
-            return self._local_model
+            model, loaded_device, loaded_compute_type = self._load_whisper_model(
+                WhisperModel, source, device, compute_type
+            )
+
+            with self._local_model_lock:
+                if generation != self._model_generation:
+                    self._log("discarding stale local model", source=source, generation=generation)
+                    return model
+                self._local_model = model
+                self._local_model_source = source
+                self.cfg["_runtime_device"] = loaded_device
+                self.cfg["_runtime_compute_type"] = loaded_compute_type
+            self._log(
+                "local model loaded",
+                source=source,
+                device=loaded_device,
+                compute_type=loaded_compute_type,
+            )
+            return model
 
     def _resolve_runtime_device(self):
         device, compute_type, cuda_info = resolve_whisper_runtime(
@@ -1425,7 +1696,7 @@ class WhisperOverlay:
             return None
 
         fallback_compute_type = "int8"
-        if compute_type not in {"auto", "float16", "int8_float16"}:
+        if compute_type not in {"auto", "float16", "int8_float16", "int8_bfloat16"}:
             fallback_compute_type = compute_type
 
         self._log(
@@ -1439,14 +1710,15 @@ class WhisperOverlay:
 
     def _release_local_model(self):
         with self._local_model_lock:
+            self._model_generation += 1
             self._local_model = None
             self._local_model_source = None
             self.cfg.pop("_runtime_device", None)
             self.cfg.pop("_runtime_compute_type", None)
-        self._preload_started = False
-        self._preload_failed = False
-        self._preload_thread = None
-        self._runtime_notice = None
+            self._preload_started = False
+            self._preload_failed = False
+            self._preload_thread = None
+            self._runtime_notice = None
 
     def _is_local_model_ready(self):
         with self._local_model_lock:
@@ -1471,14 +1743,16 @@ class WhisperOverlay:
 
     def _preload_local_model(self):
         try:
+            self._ui_call(lambda: self._set_status("загрузка модели…"))
             self._log("model preload start", perf=self._get_perf_snapshot())
             self._get_local_model()
             self._log("model preload done", perf=self._get_perf_snapshot())
-            self.root.after(0, lambda: self._set_status("модель готова ✓"))
+            if self._is_local_model_ready():
+                self._ui_call(lambda: self._set_status("модель готова ✓"))
         except Exception as err:
             self._preload_failed = True
             self._log_exception("model preload", err)
-            self.root.after(0, lambda e=err: self._set_status(f"model preload: {e}", True))
+            self._ui_call(lambda e=err: self._set_status(f"model preload: {e}", True))
 
     def _update_backend_label(self, backend=None):
         text = "API"
@@ -1502,10 +1776,38 @@ class WhisperOverlay:
 
     def _on_close(self):
         self._log("overlay closing", perf=self._get_perf_snapshot())
-        if self._stats_after:
-            self.root.after_cancel(self._stats_after)
+        self._closing = True
         self.recording = False
-        save_cfg(self.cfg)
+        if self._stats_after:
+            try:
+                self.root.after_cancel(self._stats_after)
+            except Exception:
+                pass
+            self._stats_after = None
+        if self._hotkey_ref is not None:
+            try:
+                import keyboard
+                keyboard.remove_hotkey(self._hotkey_ref)
+            except Exception:
+                pass
+            self._hotkey_ref = None
+        if self._mouse_listener is not None:
+            try:
+                self._mouse_listener.stop()
+            except Exception:
+                pass
+            self._mouse_listener = None
+        if self.stream is not None:
+            try:
+                self.stream.stop()
+                self.stream.close()
+            except Exception:
+                pass
+            self.stream = None
+        try:
+            save_cfg(self.cfg)
+        except Exception:
+            self._log_exception("save config on close")
         self.root.destroy()
 
     def run(self):
@@ -1515,5 +1817,9 @@ class WhisperOverlay:
 
 
 if __name__ == "__main__":
+    acquired, _handle = acquire_single_instance()
+    if not acquired:
+        show_message_box("Whisper Overlay уже запущен.")
+        sys.exit(0)
     app = WhisperOverlay()
     app.run()
