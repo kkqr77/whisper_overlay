@@ -5,3 +5,4 @@ logs/
 models/
 .whisper_support.json
 *.log
+.pytest_cache/

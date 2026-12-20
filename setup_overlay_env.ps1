@@ -1,5 +1,12 @@
 param(
-    [string]$VenvPath = ".venv"
+    [string]$VenvPath = ".venv",
+    [ValidateSet("auto", "nvidia", "torch", "cpu")]
+    [string]$GpuRuntime = "auto",
+    [string]$TorchVersion = "2.11.0+cu128",
+    [string]$TorchIndexUrl = "https://download.pytorch.org/whl/cu128",
+    [string]$CublasSpec = "nvidia-cublas-cu12>=12.4,<13",
+    [string]$CudnnSpec = "nvidia-cudnn-cu12>=9.5,<10",
+    [string]$CudaRuntimeSpec = "nvidia-cuda-runtime-cu12>=12.4,<13"
 )
 
 $ErrorActionPreference = "Stop"
@@ -8,8 +15,6 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $venvDir = Join-Path $root $VenvPath
 $python = Join-Path $venvDir "Scripts\python.exe"
 $pip = Join-Path $venvDir "Scripts\pip.exe"
-$torchIndexUrl = "https://download.pytorch.org/whl/cu128"
-$torchVersion = "2.11.0+cu128"
 
 function Invoke-Checked {
     param(
@@ -20,6 +25,34 @@ function Invoke-Checked {
     if ($LASTEXITCODE -ne 0) {
         throw "Command failed with exit code $LASTEXITCODE"
     }
+}
+
+function Test-NvidiaGpu {
+    if (Get-Command "nvidia-smi" -ErrorAction SilentlyContinue) {
+        return $true
+    }
+    try {
+        $gpus = Get-CimInstance Win32_VideoController -ErrorAction Stop
+        foreach ($gpu in $gpus) {
+            if ($gpu.Name -match "NVIDIA") {
+                return $true
+            }
+        }
+    } catch {
+    }
+    return $false
+}
+
+if (-not (Get-Command "python" -ErrorAction SilentlyContinue)) {
+    throw "python not found in PATH (Python 3.12 is recommended)"
+}
+$baseVersion = (& python -c "import sys; print('%d.%d.%d' % sys.version_info[:3])").Trim()
+$versionParts = $baseVersion.Split(".")
+if ([int]$versionParts[0] -lt 3 -or ([int]$versionParts[0] -eq 3 -and [int]$versionParts[1] -lt 10)) {
+    throw "Python 3.10+ is required, found $baseVersion"
+}
+if (-not ($versionParts[0] -eq "3" -and $versionParts[1] -eq "12")) {
+    Write-Warning "Python 3.12 is recommended, found $baseVersion"
 }
 
 if (-not (Test-Path $python)) {
@@ -33,18 +66,42 @@ Invoke-Checked { & $python -m pip install --upgrade pip }
 Write-Host "Installing overlay requirements..."
 Invoke-Checked { & $pip install -r (Join-Path $root "requirements.txt") }
 
-$installedTorchVersion = ""
-try {
-    $installedTorchVersion = (& $python -c "import importlib.util as u; import sys; spec=u.find_spec('torch'); print(__import__('torch').__version__ if spec else '')").Trim()
-} catch {
-    $installedTorchVersion = ""
+$hasGpu = Test-NvidiaGpu
+$runtime = $GpuRuntime.ToLowerInvariant()
+if ($runtime -eq "auto") {
+    if ($hasGpu) {
+        $runtime = "nvidia"
+    } else {
+        $runtime = "cpu"
+    }
 }
 
-if ($installedTorchVersion -ne $torchVersion) {
-    Write-Host "Installing CUDA-enabled torch runtime..."
-    Invoke-Checked { & $pip install --index-url $torchIndexUrl "torch==$torchVersion" }
-} else {
-    Write-Host "CUDA-enabled torch runtime already installed: $installedTorchVersion"
+if ($runtime -eq "cpu") {
+    if ($hasGpu) {
+        Write-Host "NVIDIA GPU detected, but GpuRuntime=cpu was requested: skipping GPU runtime."
+    } else {
+        Write-Host "No NVIDIA GPU detected: skipping GPU runtime (CPU int8 mode will be used)."
+    }
+} elseif ($runtime -eq "nvidia") {
+    if (-not $hasGpu) {
+        Write-Warning "NVIDIA GPU was not detected, but GpuRuntime=nvidia was requested; installing anyway."
+    }
+    Write-Host "Installing slim CUDA runtime (cuBLAS + cuDNN + CUDA runtime wheels, without torch)..."
+    Invoke-Checked { & $pip install $CublasSpec $CudnnSpec $CudaRuntimeSpec }
+} elseif ($runtime -eq "torch") {
+    $installedTorchVersion = ""
+    try {
+        $installedTorchVersion = (& $python -c "import importlib.util as u; import sys; spec=u.find_spec('torch'); print(__import__('torch').__version__ if spec else '')").Trim()
+    } catch {
+        $installedTorchVersion = ""
+    }
+
+    if ($installedTorchVersion -ne $TorchVersion) {
+        Write-Host "Installing CUDA-enabled torch runtime ($TorchVersion)..."
+        Invoke-Checked { & $pip install --index-url $TorchIndexUrl "torch==$TorchVersion" }
+    } else {
+        Write-Host "CUDA-enabled torch runtime already installed: $installedTorchVersion"
+    }
 }
 
 Write-Host "Probing Whisper runtime..."
@@ -56,10 +113,14 @@ import sys
 from pathlib import Path
 
 site_packages = Path(sys.prefix) / "Lib" / "site-packages"
-for dll_dir in (
+dll_dirs = [
     site_packages / "torch" / "lib",
     site_packages / "ctranslate2",
-):
+]
+nvidia_root = site_packages / "nvidia"
+if nvidia_root.is_dir():
+    dll_dirs.extend(sorted(nvidia_root.glob("*/bin")))
+for dll_dir in dll_dirs:
     if os.name == "nt" and dll_dir.is_dir():
         os.add_dll_directory(str(dll_dir))
 
@@ -96,9 +157,21 @@ print(json.dumps({
 }, ensure_ascii=False, indent=2))
 '@
 
-$probeScript | & $python -
+$probeOutput = $probeScript | & $python -
 if ($LASTEXITCODE -ne 0) {
     throw "Whisper runtime probe failed with exit code $LASTEXITCODE"
+}
+$probeOutput | ForEach-Object { Write-Host $_ }
+
+try {
+    $probe = ($probeOutput -join "`n") | ConvertFrom-Json
+    if ($probe.cuda_devices -gt 0 -and $probe.cudnn_ready) {
+        Write-Host "GPU runtime is ready ($($probe.cuda_devices) CUDA device(s), cuDNN OK)."
+    } else {
+        Write-Host "GPU runtime is not ready: the overlay will run on CPU (int8)."
+    }
+} catch {
+    Write-Warning "Could not parse the runtime probe output."
 }
 
 Write-Host "Environment setup complete."
