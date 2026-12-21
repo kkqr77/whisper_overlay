@@ -42,6 +42,8 @@ DEFAULT_CFG = {
     "auto_copy":  True,
     "opacity":    0.93,
     "hotkey":     "ctrl+shift+r",
+    "mouse_button": "x1",
+    "show_snippets": True,
     "chunk_sec":  3,
     "partial_context_sec": 8,
     "snippets": [
@@ -166,6 +168,23 @@ def ensure_period(text):
     if text and text[-1] not in ".!?":
         return text + "."
     return text
+
+
+MOUSE_BUTTON_LABELS = {
+    "x1": "M4 (назад)",
+    "x2": "M5 (вперёд)",
+    "middle": "средняя (колесо)",
+    "none": "выкл",
+}
+BINDABLE_MOUSE_BUTTONS = ("x1", "x2", "middle")
+
+
+def mouse_button_label(name):
+    return MOUSE_BUTTON_LABELS.get(name, name or "выкл")
+
+
+def mouse_button_name(button):
+    return str(getattr(button, "name", button)).lower()
 
 
 CF_UNICODETEXT = 13
@@ -527,6 +546,8 @@ class WhisperOverlay:
         self._last_partial  = ""           # last partial text shown
         self._hotkey_ref    = None
         self._mouse_listener = None
+        self._mouse_capture = False
+        self._mouse_bind_callback = None
         self._local_model   = None
         self._local_model_source = None
         self._local_model_lock = threading.Lock()
@@ -782,8 +803,16 @@ class WhisperOverlay:
 
     def _build_snippets(self):
         self.snip_outer = tk.Frame(self.content, bg=C["bg"])
-        self.snip_outer.pack(fill="x", padx=10, pady=(2, 10))
         self._render_snippets()
+        self._apply_snippets_visibility()
+
+    def _apply_snippets_visibility(self):
+        show = bool(self.cfg.get("show_snippets", True))
+        if show:
+            if not self.snip_outer.winfo_manager():
+                self.snip_outer.pack(fill="x", padx=10, pady=(2, 10))
+        elif self.snip_outer.winfo_manager():
+            self.snip_outer.pack_forget()
 
     def _render_snippets(self):
         for w in self.snip_outer.winfo_children():
@@ -937,19 +966,33 @@ class WhisperOverlay:
             from pynput import mouse
 
             def on_click(x, y, button, pressed):
-                # Button.x1 = M4 (back), Button.x2 = M5 (forward)
-                if button == mouse.Button.x1 and pressed:
+                if not pressed:
+                    return
+                name = mouse_button_name(button)
+                if self._mouse_capture:
+                    if name in BINDABLE_MOUSE_BUTTONS:
+                        self._mouse_capture = False
+                        self._ui_call(lambda n=name: self._on_mouse_captured(n))
+                    return
+                configured = self.cfg.get("mouse_button", "x1")
+                if configured and configured != "none" and name == configured:
                     self._ui_call(self.toggle_record)
 
             listener = mouse.Listener(on_click=on_click)
             listener.daemon = True
             listener.start()
             self._mouse_listener = listener
-            self._set_status("M4 готов")
+            self._set_status(f"мышь: {mouse_button_label(self.cfg.get('mouse_button', 'x1'))}")
         except ImportError:
             self._set_status("нет pynput (pip install pynput)")
         except Exception as err:
             self._set_status(f"мышь: {err}", True)
+
+    def _on_mouse_captured(self, name):
+        self._log("mouse button captured", button=name)
+        callback = self._mouse_bind_callback
+        if callback is not None:
+            callback(name)
 
     # ── Запись ────────────────────────────────────────────────────────────────
 
@@ -1298,7 +1341,7 @@ class WhisperOverlay:
         win.configure(bg=C["bg"])
         win.attributes("-topmost", True)
         win.resizable(False, False)
-        win.geometry("400x360")
+        win.geometry("430x410")
 
         tk.Label(win, text="Настройки", bg=C["bg"], fg=C["text"],
                  font=("Consolas", 12, "bold")).pack(pady=10)
@@ -1323,7 +1366,62 @@ class WhisperOverlay:
                      font=("Consolas", 10)).pack(side="left", fill="x", expand=True)
             fields.append((var, key))
 
+        mouse_row = tk.Frame(win, bg=C["bg"])
+        mouse_row.pack(fill="x", padx=16, pady=4)
+        tk.Label(mouse_row, text="Кнопка мыши", width=14, anchor="w",
+                 bg=C["bg"], fg=C["muted"],
+                 font=("Consolas", 10)).pack(side="left")
+        mouse_var = tk.StringVar(value=str(self.cfg.get("mouse_button", "x1") or "none"))
+        mouse_lbl = tk.Label(mouse_row, text=mouse_button_label(mouse_var.get()),
+                             anchor="w", bg=C["bg"], fg=C["accent"],
+                             font=("Consolas", 10))
+        mouse_lbl.pack(side="left", fill="x", expand=True)
+
+        def set_mouse_value(value):
+            mouse_var.set(value)
+            mouse_lbl.configure(text=mouse_button_label(value), fg=C["accent"])
+
+        def start_capture():
+            if self._mouse_listener is None:
+                mouse_lbl.configure(text="pynput не активен", fg=C["rec"])
+                return
+            self._mouse_capture = True
+            self._mouse_bind_callback = set_mouse_value
+            mouse_lbl.configure(text="нажми кнопку мыши…", fg=C["warn"])
+
+        def disable_mouse():
+            self._mouse_capture = False
+            set_mouse_value("none")
+
+        tk.Button(mouse_row, text="Назначить", command=start_capture,
+                  bg=C["btn"], fg=C["text"], relief="flat", bd=0, padx=6, pady=2,
+                  font=("Consolas", 9), cursor="hand2",
+                  activebackground=C["bg3"]).pack(side="left", padx=2)
+        tk.Button(mouse_row, text="Выкл", command=disable_mouse,
+                  bg=C["btn"], fg=C["text"], relief="flat", bd=0, padx=6, pady=2,
+                  font=("Consolas", 9), cursor="hand2",
+                  activebackground=C["bg3"]).pack(side="left", padx=2)
+        tk.Label(win, text="Назначить: нажми боковую или среднюю кнопку мыши",
+                 bg=C["bg"], fg=C["muted"], font=("Consolas", 8)).pack(padx=16, anchor="w")
+
+        show_snip_var = tk.BooleanVar(value=bool(self.cfg.get("show_snippets", True)))
+        tk.Checkbutton(win, text="Показывать быстрые фразы", variable=show_snip_var,
+                       bg=C["bg"], fg=C["muted"], selectcolor=C["bg2"],
+                       activebackground=C["bg"], activeforeground=C["text"],
+                       font=("Consolas", 10), anchor="w", bd=0,
+                       highlightthickness=0).pack(fill="x", padx=16, pady=(8, 0))
+
+        def on_destroy(event):
+            if event.widget is win:
+                self._mouse_capture = False
+                self._mouse_bind_callback = None
+
+        win.bind("<Destroy>", on_destroy)
+
         def apply():
+            prev_device = self.cfg.get("device")
+            prev_compute = self.cfg.get("compute_type")
+            prev_hotkey = self.cfg.get("hotkey")
             for var, key in fields:
                 v = var.get().strip()
                 if key == "opacity":
@@ -1350,12 +1448,22 @@ class WhisperOverlay:
                 elif key in {"device", "compute_type"}:
                     v = v.lower() or "auto"
                 self.cfg[key] = v
+            self.cfg["mouse_button"] = mouse_var.get() or "x1"
+            self.cfg["show_snippets"] = bool(show_snip_var.get())
+            runtime_changed = (
+                self.cfg.get("device") != prev_device
+                or self.cfg.get("compute_type") != prev_compute
+            )
+            if runtime_changed:
+                self._release_local_model()
             self._endpoint_down = False
-            self._release_local_model()
             save_cfg(self.cfg)
-            self._try_register_hotkey()
+            if self.cfg.get("hotkey") != prev_hotkey:
+                self._try_register_hotkey()
             self._update_backend_label()
-            self._start_model_preload()
+            if runtime_changed:
+                self._start_model_preload()
+            self._apply_snippets_visibility()
             win.destroy()
             self._set_status("сохранено!")
 
@@ -1363,6 +1471,9 @@ class WhisperOverlay:
                   bg=C["accent"], fg="white", relief="flat", bd=0,
                   padx=16, pady=6, font=("Consolas", 10),
                   cursor="hand2").pack(pady=10)
+
+        win.update_idletasks()
+        win.geometry(f"430x{max(410, win.winfo_reqheight())}")
 
     # ── Служебное ─────────────────────────────────────────────────────────────
 

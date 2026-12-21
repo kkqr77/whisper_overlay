@@ -244,3 +244,57 @@ def test_save_cfg_strips_private_keys(tmp_path, monkeypatch):
     assert "_runtime_compute_type" not in saved
     assert saved["hotkey"] == wo.DEFAULT_CFG["hotkey"]
     assert saved["model"] == wo.DEFAULT_CFG["model"]
+
+
+# ---- mouse button & snippets settings -------------------------------------
+
+def test_mouse_button_helpers():
+    assert wo.mouse_button_label("x1") == "M4 (назад)"
+    assert wo.mouse_button_label("x2") == "M5 (вперёд)"
+    assert wo.mouse_button_label("middle") == "средняя (колесо)"
+    assert wo.mouse_button_label("none") == "выкл"
+    assert wo.mouse_button_label("") == "выкл"
+    assert wo.mouse_button_label("custom") == "custom"
+    assert wo.mouse_button_name("x1") == "x1"
+
+    class FakeButton:
+        name = "X2"
+
+    assert wo.mouse_button_name(FakeButton()) == "x2"
+
+
+def test_mouse_button_bindable_set():
+    assert wo.BINDABLE_MOUSE_BUTTONS == ("x1", "x2", "middle")
+    assert "left" not in wo.BINDABLE_MOUSE_BUTTONS
+    assert "right" not in wo.BINDABLE_MOUSE_BUTTONS
+
+
+def test_default_cfg_has_mouse_and_snippets_settings():
+    assert wo.DEFAULT_CFG["mouse_button"] == "x1"
+    assert wo.DEFAULT_CFG["show_snippets"] is True
+
+
+def test_load_cfg_adds_mouse_and_snippets_defaults(tmp_path, monkeypatch):
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text(
+        json.dumps({"model": "large-v3", "hotkey": "ctrl+shift+r"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(wo, "CFG_PATH", str(cfg_path))
+    monkeypatch.setattr(wo, "_list_local_models", lambda: [])
+    cfg = wo.load_cfg()
+    assert cfg["mouse_button"] == "x1"
+    assert cfg["show_snippets"] is True
+
+
+def test_load_cfg_preserves_custom_mouse_and_snippets_settings(tmp_path, monkeypatch):
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text(
+        json.dumps({"model": "large-v3", "mouse_button": "x2", "show_snippets": False}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(wo, "CFG_PATH", str(cfg_path))
+    monkeypatch.setattr(wo, "_list_local_models", lambda: [])
+    cfg = wo.load_cfg()
+    assert cfg["mouse_button"] == "x2"
+    assert cfg["show_snippets"] is False

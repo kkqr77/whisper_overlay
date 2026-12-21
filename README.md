@@ -13,8 +13,8 @@ RU | [EN](#english)
 - Поддержка CUDA-стека внутри `.venv`: лёгкие колёса cuBLAS/cuDNN или `torch` CUDA
 - Live partial transcription во время записи
 - Финальная расшифровка после остановки записи
-- Горячая клавиша для старта и остановки + боковая кнопка мыши M4
-- Быстрые фразы / snippets
+- Горячая клавиша для старта и остановки + переназначаемая кнопка мыши (M4 / M5 / средняя / выкл)
+- Быстрые фразы / snippets (блок можно скрыть в настройках)
 - Автокопирование результата (через системный буфер обмена Windows — текст не пропадает после закрытия overlay)
 - Опциональный OpenAI-compatible endpoint fallback
 - Защита от запуска второго экземпляра
@@ -115,11 +115,14 @@ run_overlay.bat
 - модель
 - язык
 - hotkey
+- кнопка мыши (`mouse_button`: `x1` = M4, `x2` = M5, `middle`, `none` = выкл)
 - прозрачность (0.3–1.0)
-- snippet-фразы
+- snippet-фразы и показ блока быстрых фраз (`show_snippets`)
 - `chunk_sec` и `partial_context_sec` (live-окно)
 - backend (`auto` / `local` / `endpoint`), endpoint и `endpoint_timeout_sec`
 - настройки backend/runtime (`device`, `compute_type`)
+
+В окне настроек кнопку мыши можно переназначить: нажать «Назначить» и затем нужную боковую (M4/M5) или среднюю кнопку мыши; «Выкл» отключает реакцию на мышь, «Сохранить» применяет выбор. Галочка «Показывать быстрые фразы» скрывает или возвращает блок сниппетов.
 
 ## Endpoint fallback
 
@@ -157,8 +160,8 @@ Lightweight Windows overlay for microphone recording and fast Whisper transcript
 - CUDA runtime support inside `.venv`: slim cuBLAS/cuDNN wheels or CUDA-enabled `torch`
 - Live partial transcription while recording
 - Final transcription after stopping recording
-- Hotkey-based start/stop + M4 mouse button
-- Quick text snippets
+- Hotkey-based start/stop + rebindable mouse button (M4 / M5 / middle / off)
+- Quick text snippets (the block can be hidden in settings)
 - Auto-copy support (written via the Windows clipboard API, so text survives app exit)
 - Optional OpenAI-compatible endpoint fallback
 - Single-instance guard
@@ -259,11 +262,14 @@ This file can contain:
 - model selection
 - language
 - hotkey
+- mouse button (`mouse_button`: `x1` = M4, `x2` = M5, `middle`, `none` = off)
 - opacity (0.3–1.0)
-- snippets
+- snippets and whether the quick phrases block is shown (`show_snippets`)
 - `chunk_sec` and `partial_context_sec` (live window)
 - backend (`auto` / `local` / `endpoint`), endpoint and `endpoint_timeout_sec`
 - backend/runtime settings (`device`, `compute_type`)
+
+In the settings window you can rebind the mouse button: click "Назначить" and press the desired side (M4/M5) or middle mouse button; "Выкл" disables mouse triggering and "Сохранить" applies the choice. The "Показывать быстрые фразы" checkbox hides or restores the snippets block.
 
 ## Endpoint Fallback
 
